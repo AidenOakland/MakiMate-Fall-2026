@@ -13,7 +13,7 @@ BT_MAC = "88:A2:9E:5A:BF:19"
 BT_CHANNEL = 1
 TIMEOUT = 2.0
 
-OUTPUT_DIR = "/home/makimate/MakiMate-Fall-2026/MicroMate/LLM_Capture"
+OUTPUT_DIR = os.path.dirname(os.path.abspath(__file__))
 IMAGE_PATH = os.path.join(OUTPUT_DIR, "timer_capture.jpg")
 BASE64_PATH = os.path.join(OUTPUT_DIR, "llm_base64.txt")
 

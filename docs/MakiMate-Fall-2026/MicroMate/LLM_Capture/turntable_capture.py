@@ -20,6 +20,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 import cv2
 import numpy as np
 from gpiozero import OutputDevice
@@ -335,7 +337,15 @@ class TurntableCapture:
             (255, 255, 255),
             1,
         )
-        cv2.imshow("MakiMate Phase 1: Turntable Food ID", preview)
+        preview = cv2.resize(preview, (640, 360), interpolation=cv2.INTER_AREA)
+        win_name = "MakiMate Phase 1: Turntable Food ID"
+        if not getattr(self, "_win_placed", False):
+            cv2.namedWindow(win_name, cv2.WINDOW_AUTOSIZE)
+            cv2.imshow(win_name, preview)
+            cv2.moveWindow(win_name, 1250, 320)
+            self._win_placed = True
+        else:
+            cv2.imshow(win_name, preview)
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"):
             return "quit"

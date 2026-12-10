@@ -15,15 +15,14 @@ import os
 import re
 import time
 import requests
+import serial
 from PIL import Image, ImageEnhance, ImageOps
 import cv2
 import numpy as np
 
 from Call_and_Respond_LLM import (
-    BT_MAC,
-    BT_CHANNEL,
-    TIMEOUT,
-    BTSerial,
+    SERIAL_PORT,
+    BAUD_RATE,
     OUTPUT_DIR,
     BASE64_PATH,
     request_and_save_frame,
@@ -182,7 +181,7 @@ def query_vision_llm(base64_image: str, prompt: str = PROMPT) -> tuple[str | Non
         return None, llm_elapsed
 
 
-def run_autonomous_cook_cycle(ser: BTSerial) -> None:
+def run_autonomous_cook_cycle(ser: serial.Serial) -> None:
     """
     Starts polling immediately upon door close (1).
     Uses wall-clock elapsed time between frames to reject 7-segment glare jumps
@@ -207,7 +206,7 @@ def run_autonomous_cook_cycle(ser: BTSerial) -> None:
         except TimeoutError as e:
             print(f"[CAM WARN] {e} — retrying...")
             continue
-        except OSError as e:
+        except serial.SerialException as e:
             print(f"[CAM ERROR] Serial connection lost: {e}")
             raise
 
@@ -341,11 +340,14 @@ def run_autonomous_cook_cycle(ser: BTSerial) -> None:
 
 def main() -> None:
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    print(f"Connecting to Pico camera on {BT_MAC} (channel {BT_CHANNEL})...")
+    print(f"Connecting to Pico camera on {SERIAL_PORT}...")
 
     door_state: str = "0"  # Start assuming door is open (0) so entering 1 triggers a cycle
 
-    with BTSerial(BT_MAC, channel=BT_CHANNEL, timeout=TIMEOUT) as ser:
+    with serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=2.0) as ser:
+        ser.dtr = True
+        ser.rts = True
+        time.sleep(2.0)  # Let Bluetooth RFCOMM link settle
         ser.reset_input_buffer()
         ser.reset_output_buffer()
 

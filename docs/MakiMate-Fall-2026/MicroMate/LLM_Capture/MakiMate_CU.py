@@ -16,10 +16,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 import cv2
 import numpy as np
 import requests
-import serial
 from PIL import Image, ImageEnhance, ImageOps
 import array
 import io
@@ -29,8 +30,10 @@ import math
 from turntable_capture import scan_food_on_turntable
 
 from Call_and_Respond_LLM import (
-    SERIAL_PORT,
-    BAUD_RATE,
+    BT_MAC,
+    BT_CHANNEL,
+    TIMEOUT,
+    BTSerial,
     OUTPUT_DIR,
     BASE64_PATH,
     request_and_save_frame,
@@ -57,10 +60,10 @@ PROMPT = (
 OLLAMA_TIMEOUT = 60.0
 
 # --- Standard Neural Audio TTS Configuration ---
-PRIMARY_MODEL_PATH = Path.home() / ".local/share/piper/en_US-lessac-medium.onnx"
-SECONDARY_MODEL_PATH = Path.home() / ".local/share/piper/en_US-joe-medium.onnx"
+PRIMARY_MODEL_PATH = Path.home() / ".local/share/piper/en_GB-jenny_dioco-medium.onnx"
+SECONDARY_MODEL_PATH = Path.home() / ".local/share/piper/en_US-amy-medium.onnx"
 PIPER_SAMPLE_RATE = "22050"
-PIPER_LENGTH_SCALE = "1.06"    # Calm, clear speaking cadence for accessibility
+PIPER_LENGTH_SCALE = "0.96"    # Calm, clear speaking cadence for accessibility
 TTS_SPEECH_RATE_WPM = 145      # Fallback rate if espeak-ng is used
 
 _tts_started = False
@@ -75,55 +78,6 @@ _playback_end_ts: float = 0.0
 
 
 
-# --- RFCOMM AUTO-RECOVERY HELPER ---
-import subprocess as _subprocess
-
-BT_SETUP_SCRIPT_PATH = "/home/makimate/MakiMate-Fall-2026/scripts/bt_setup.sh"
-RFCOMM_RECOVER_COOLDOWN_SEC = 3.0
-_last_bt_setup_attempt = 0.0
-
-def ensure_rfcomm_port(port_path: str = "/dev/rfcomm0", force_setup: bool = False) -> bool:
-    global _last_bt_setup_attempt
-    import os as _os, time as _time
-    if _os.path.exists(port_path) and not force_setup:
-        return True
-    now = _time.monotonic()
-    if (now - _last_bt_setup_attempt) < RFCOMM_RECOVER_COOLDOWN_SEC:
-        return _os.path.exists(port_path)
-    _last_bt_setup_attempt = now
-    print(f"  [BT RECOVERY] {port_path} {'resetting' if force_setup else 'missing'} — running {BT_SETUP_SCRIPT_PATH}...")
-    try:
-        res = _subprocess.run(
-            ["bash", BT_SETUP_SCRIPT_PATH],
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
-        if res.returncode != 0:
-            print(f"  [BT RECOVERY] bt_setup.sh exited {res.returncode}: {(res.stderr or res.stdout).strip()}")
-    except Exception as exc:
-        print(f"  [BT RECOVERY] bt_setup.sh failed: {exc}")
-    return _os.path.exists(port_path)
-
-def reopen_rfcomm_serial(current_ser, port_path: str = "/dev/rfcomm0", baud: int = 115200, timeout: float = 0.1, force_setup: bool = False):
-    import os as _os, time as _time, serial as _serial
-    if current_ser is not None:
-        try:
-            current_ser.close()
-        except Exception:
-            pass
-    if not ensure_rfcomm_port(port_path, force_setup=force_setup):
-        _time.sleep(1.0)
-        if not ensure_rfcomm_port(port_path, force_setup=True):
-            return None
-    try:
-        ser_new = _serial.Serial(port_path, baud, timeout=timeout)
-        print(f"  [BT RECOVERY] Reopened {port_path} at {baud} baud.")
-        return ser_new
-    except Exception as exc:
-        print(f"  [BT RECOVERY] Could not open {port_path}: {exc}")
-        return None
-# --- END RFCOMM AUTO-RECOVERY HELPER ---
 
 def _ensure_tts_stream() -> bool:
     """Starts persistent Piper TTS + low-buffer aplay stream once so responses are near-instant."""
@@ -256,7 +210,7 @@ CONFIRM_WORDS = {
     "done", "next", "ready", "yes", "yeah", "yep", "finished", "complete", "completed", "ok", "okay", "continue"
 }
 REPEAT_WORDS = {
-    "repeat", "again", "what", "say", "pardon", "sorry", "huh"
+    "repeat", "again", "pardon", "sorry", "huh"
 }
 HELP_WORDS = {
     "help", "stop", "wait", "pause", "caregiver"
@@ -265,6 +219,8 @@ HELP_WORDS = {
 # --- Preview & Display Configuration ---
 SHOW_PHASE2_PREVIEW = True
 PHASE2_WINDOW_NAME = "MakiMate Phase 2: MicroMate Microwave Display"
+PHASE2_WINDOW_PLACED = False
+LAST_PHASE2_BLANK_IMAGE: str | None = None
 
 # --- Target Cook Time, Cooldown & Cumulative Safety Thresholds ---
 DEFAULT_TARGET_SECONDS = 47    # Fallback only if turntable scan is skipped
@@ -279,8 +235,8 @@ RELAY_CUTOFF_PCT = 0.50        # +50% over target -> trigger relay: 1
 
 # --- Wall-Clock Timeout & Display Safeguards ---
 EMPTY_IDLE_TIMEOUT_SEC = 45.0  # Wait up to 45 real seconds for user to enter time after door close
-MAX_BLANK_READS = 2            # Consecutive NONE/black reads after cooking -> power cut
-MAX_STALLED_READS = 3          # Consecutive unchanged timer reads -> user pressed Stop/Pause
+MAX_BLANK_READS = 6            # Consecutive NONE/black reads after cooking -> power cut
+MAX_STALLED_READS = 8          # Consecutive unchanged timer reads -> user pressed Stop/Pause
 DOOR_CLOSE_SETTLE_SEC = 1.5    # Confirm door stayed closed for 1.5s before starting cook cycle
 DOOR_OPEN_CONFIRM_SEC = 3.5    # Require 3.5s of uninterrupted '0' (no '1' blips) to abort mid-cycle
 DOOR_PLACEMENT_OPEN_MIN_SEC = 1.0 # Door must stay open for >= 1.0s during placement to count as food put in
@@ -306,6 +262,16 @@ def speak_text(text: str, blocking: bool = False) -> None:
         with _speak_serial_lock:
             try:
                 if _ensure_tts_stream() and _piper_proc is not None and _piper_proc.stdin is not None:
+                    # Wake sleeping speaker amp after >=0.20s gap and always pad 180ms before sharp initial consonants like "Step"
+                    import struct
+                    sr = int(PIPER_SAMPLE_RATE)
+                    if time.monotonic() > (_playback_end_ts + 0.20):
+                        wake_samples = [int(450 * math.sin(2 * math.pi * 45 * i / sr)) for i in range(int(sr * 0.35))]
+                        wake_pulse = struct.pack(f"<{len(wake_samples)}h", *wake_samples) + (b"\x00\x00" * int(sr * 0.18))
+                        _speech_q.put(wake_pulse)
+                    else:
+                        _speech_q.put(b"\x00\x00" * int(sr * 0.18))
+
                     start_count = _piper_chunk_count
                     dispatch_ts = time.monotonic()
                     _piper_proc.stdin.write((clean_text + "\n").encode("utf-8"))
@@ -323,7 +289,7 @@ def speak_text(text: str, blocking: bool = False) -> None:
                         # 3. Wait until queued audio finishes playing out of the speaker
                         while not _speech_q.empty() or time.monotonic() < _playback_end_ts:
                             time.sleep(0.01)
-                        time.sleep(0.45)  # Let HDMI speaker buffer & room echo finish before opening mic
+                        time.sleep(0.15)  # Brief settle before opening mic
                     return
 
                 if shutil.which("espeak-ng"):
@@ -418,7 +384,7 @@ class VoiceConfirmationListener:
                         if match:
                             source_id = match.group(1)
                             subprocess.run(["wpctl", "set-default", source_id], check=False)
-                            subprocess.run(["wpctl", "set-volume", source_id, "0.90"], check=False)
+                            subprocess.run(["wpctl", "set-volume", source_id, "0.78"], check=False)
                             return
         except Exception as e:
             print(f"[MIC WARN] Could not auto-select RØDE mic via wpctl ({e}).")
@@ -506,9 +472,9 @@ class VoiceConfirmationListener:
                 door_tracker["confirmed_state"] = last_v
                 if last_v == "0":
                     door_tracker["opened_since"] = eff_since
-                    door_tracker["opened_for_placement"] = False
+                    door_tracker["opened_for_placement"] = True
                     door_tracker["closed_after_placement"] = False
-                    print("  [DOOR CHECK] Microwave door OPENED (0) — hold open at least 1.0s while placing food...")
+                    print("  [DOOR CHECK] Microwave door OPENED (0) detected!")
                 elif last_v == "1":
                     if door_tracker.get("opened_for_placement"):
                         opened_at = door_tracker.get("opened_since")
@@ -536,7 +502,7 @@ class VoiceConfirmationListener:
         step_num: int,
         total_steps: int,
         step_text: str,
-        ser: serial.Serial | None = None,
+        ser: BTSerial | None = None,
         door_tracker: dict | None = None,
         require_door_cycle: bool = False,
     ) -> str:
@@ -571,10 +537,12 @@ class VoiceConfirmationListener:
         allowed_vocab = sorted(CONFIRM_WORDS | REPEAT_WORDS | HELP_WORDS) + ["[unk]"]
         rec = KaldiRecognizer(self.model, MIC_SAMPLE_RATE, json.dumps(allowed_vocab))
         rec.SetWords(False)
+        last_partial_hits: set[str] = set()
+        partial_streak = 0
 
-        MIN_SPEECH_RMS = 300.0
-        SNR_MULTIPLIER = 2.2
-        noise_floor = 150.0
+        MIN_SPEECH_RMS = 780.0
+        SNR_MULTIPLIER = 2.6
+        noise_floor = 300.0
         speech_hold_until = 0.0
         last_reminder_ts = time.monotonic()
 
@@ -586,17 +554,24 @@ class VoiceConfirmationListener:
         try:
             with self.sd.RawInputStream(
                 samplerate=MIC_SAMPLE_RATE,
-                blocksize=2000,
+                blocksize=800,
                 dtype="int16",
                 channels=1,
                 callback=_audio_callback,
             ):
+                time.sleep(0.90)
+                while not audio_q.empty():
+                    audio_q.get_nowait()
+                rec.Reset()
                 while True:
-                    if require_door_cycle and self._poll_door_transition(ser, door_tracker):
-                        return "door_verified"
+                    if ser is not None:
+                        door_cycled = self._poll_door_transition(ser, door_tracker)
+                        if require_door_cycle and door_cycled:
+                            return "door_verified"
 
                     kb_action = self._check_keyboard_enter()
                     if kb_action is not None:
+                        print(f"  [KEYBOARD BYPASS] '{kb_action}' triggered via terminal.")
                         if require_door_cycle and kb_action == "confirm":
                             return "door_verified"
                         return kb_action
@@ -617,15 +592,16 @@ class VoiceConfirmationListener:
                                 )
                         else:
                             speak_text(
-                                f"Take your time. When you finish step {step_num}, say done, or say repeat to hear it again.",
+                                f"Take your time. When you finish step {step_num}, let me know when you finish, or ask me to repeat.",
                                 blocking=True,
                             )
+                        time.sleep(0.35)
                         while not audio_q.empty():
                             audio_q.get_nowait()
                         rec.Reset()
 
                     try:
-                        data = audio_q.get(timeout=0.15)
+                        data = audio_q.get(timeout=0.05)
                     except queue.Empty:
                         continue
 
@@ -635,7 +611,7 @@ class VoiceConfirmationListener:
 
                     threshold = max(MIN_SPEECH_RMS, noise_floor * SNR_MULTIPLIER)
                     if rms >= threshold:
-                        speech_hold_until = now + 0.70
+                        speech_hold_until = now + 0.45
                     elif now > speech_hold_until:
                         noise_floor = (0.92 * noise_floor) + (0.08 * rms)
                         continue
@@ -643,8 +619,24 @@ class VoiceConfirmationListener:
                     if rec.AcceptWaveform(data):
                         res = json.loads(rec.Result())
                         heard = res.get("text", "").strip().lower()
+                        last_partial_hits = set()
+                        partial_streak = 0
                     else:
-                        continue
+                        partial = json.loads(rec.PartialResult()).get("partial", "").strip().lower()
+                        partial_hits = set(re.findall(r"[a-z]+", partial)) & (CONFIRM_WORDS | REPEAT_WORDS | HELP_WORDS)
+                        if partial_hits and partial_hits == last_partial_hits:
+                            partial_streak += 1
+                        else:
+                            last_partial_hits = partial_hits
+                            partial_streak = 1 if partial_hits else 0
+
+                        if partial_streak >= 3:
+                            heard = partial
+                            last_partial_hits = set()
+                            partial_streak = 0
+                            rec.Reset()
+                        else:
+                            continue
 
                     if not heard or heard == "[unk]":
                         continue
@@ -690,18 +682,98 @@ def format_keypad_digits(total_seconds: int) -> str:
     return ", ".join(digits)
 
 
+def _poll_latest_door_state(ser: BTSerial | None, door_tracker: dict | None) -> str | None:
+    """Drains pending door sensor lines from serial and updates door_tracker['state']."""
+    if ser is None:
+        return door_tracker.get("state") if door_tracker is not None else None
+    try:
+        while ser.in_waiting > 0:
+            raw_val = parse_door_line(ser.readline())
+            if raw_val in ("0", "1"):
+                val = settle_door_state(ser, raw_val, settle_sec=DOOR_CLOSE_SETTLE_SEC)
+                if door_tracker is not None:
+                    door_tracker["state"] = val
+                    if val == "0":
+                        door_tracker["opened_for_placement"] = True
+                    elif val == "1" and door_tracker.get("opened_for_placement"):
+                        door_tracker["closed_after_placement"] = True
+    except OSError:
+        pass
+    return door_tracker.get("state") if door_tracker is not None else None
+
+
+def _wait_for_door_closed(
+    ser: BTSerial | None,
+    door_tracker: dict | None,
+    listener: VoiceConfirmationListener,
+) -> bool:
+    """
+    Checks the microwave door state after the food placement step:
+      - If state is '1' OR None (never opened / untouched since startup), skips the close prompt.
+      - Only if the door is actively open ('0'), prompts the user to close it and polls
+        non-blockingly until '1' arrives (with a 1-reminder / Enter override safeguard).
+    """
+    if door_tracker is not None:
+        listener._poll_door_transition(ser, door_tracker)
+    current_state = _poll_latest_door_state(ser, door_tracker)
+    if door_tracker is not None and door_tracker.get("last_val") in ("0", "1"):
+        current_state = door_tracker["last_val"]
+
+    if current_state != "0":
+        print(f"[DOOR CHECK] Microwave door is closed/ready (state={current_state}) — skipping close prompt.")
+        return True
+
+    if ser is None:
+        return False
+
+    print("[DOOR CHECK] Door is open (0). Asking user to close microwave door...")
+    speak_text(
+        "Good job. Now close the microwave door firmly. I am watching for the door to close.",
+        blocking=True,
+    )
+    last_reminder = time.monotonic()
+    while True:
+        if door_tracker is not None:
+            listener._poll_door_transition(ser, door_tracker)
+        state = _poll_latest_door_state(ser, door_tracker)
+        if door_tracker is not None and door_tracker.get("last_val") == "1":
+            state = "1"
+
+        if state == "1":
+            if door_tracker is not None:
+                door_tracker["state"] = "1"
+            print("[DOOR CHECK] Microwave door closed (1) verified!")
+            return True
+
+        if listener._check_keyboard_enter() == "confirm":
+            if door_tracker is not None:
+                door_tracker["state"] = "1"
+                door_tracker["last_val"] = "1"
+            return True
+
+        if (time.monotonic() - last_reminder) >= STEP_REMINDER_SEC:
+            last_reminder = time.monotonic()
+            speak_text(
+                "The microwave door is still open. Please push the door closed until it clicks.",
+                blocking=True,
+            )
+        time.sleep(0.05)
+
+
 def run_prep_and_microwave_placement(
     food_name: str,
     target_sec: int,
     prep_steps: list[str],
     listener: VoiceConfirmationListener,
-    ser: serial.Serial | None = None,
+    ser: BTSerial | None = None,
     door_tracker: dict | None = None,
 ) -> bool:
     """
-    Walks the user through all prep steps before microwaving, then guides them to
-    put the food inside the microwave and verifies the door opens ('0') and closes ('1').
-    Returns True once the door open -> close cycle is verified.
+    Granular pre-cook walkthrough:
+      1) Prep steps (if any) with voice confirmation
+      2) Place food inside the microwave with voice confirmation
+      3) Verify door is closed (skips prompt if already closed)
+      4) Turn microwave relay ON and instruct keypad entry (Clear/Stop -> digits -> Start)
     """
     if not VOICE_AND_DIRECTIONS:
         return False
@@ -709,53 +781,53 @@ def run_prep_and_microwave_placement(
     spoken_time = format_spoken_duration(target_sec)
     keypad_buttons = format_keypad_digits(target_sec)
 
-    steps = [
+    base_prep = [
         s for s in prep_steps
         if not any(phrase in s.lower() for phrase in ("in the microwave", "into the microwave", "in microwave"))
     ]
-    if not steps:
-        steps = [
+    if not base_prep:
+        base_prep = [
             "Remove any plastic wrap, foil, or metal lids from the container so there are no sparks."
         ]
 
-    placement_step = (
-        f"Open the microwave door and place {food_name} in the center of the tray. "
-        f"Close the door firmly, press {keypad_buttons} for {spoken_time}, and press Start."
+    place_step = f"Open the microwave door and place {food_name} in the center of the tray."
+    keypad_step = (
+        f"Press Clear or Stop first, press {keypad_buttons} for {spoken_time}, and then press Start."
     )
-    steps.append(placement_step)
-    total_steps = len(steps)
+
+    all_spoken_steps = base_prep + [place_step, keypad_step]
+    total_steps = len(all_spoken_steps)
 
     intro = (
         f"I found the directions for {food_name}. "
-        f"There are {total_steps} steps before cooking starts. "
-        "When you finish each step, say done."
+        f"Let's take this one small step at a time."
     )
     print(f"\n=== PHASE 1B: GUIDED PREP WALKTHROUGH ({total_steps} Steps) ===")
     speak_text(intro, blocking=True)
-    time.sleep(0.3)
+    time.sleep(0.25)
 
+    # 1. Run prep steps + food placement step (each confirmed by voice)
+    interactive_steps = base_prep + [place_step]
     idx = 0
-    while idx < total_steps:
+    place_door_strikes = 0
+    while idx < len(interactive_steps):
         step_num = idx + 1
-        step_text = steps[idx]
-        is_final_placement_step = (idx == total_steps - 1)
+        step_text = interactive_steps[idx]
+        is_place_step = (idx == len(interactive_steps) - 1)
 
-        if is_final_placement_step and door_tracker is not None:
-            door_tracker["seen_closed_baseline"] = (door_tracker.get("state") == "1")
-            door_tracker["raw_open_since"] = None
-            door_tracker["opened_since"] = None
+        if is_place_step and door_tracker is not None and place_door_strikes == 0:
+            door_tracker["seen_closed_baseline"] = (_poll_latest_door_state(ser, door_tracker) == "1")
             door_tracker["opened_for_placement"] = False
-            door_tracker["closing_since"] = None
             door_tracker["closed_after_placement"] = False
 
         print(f"\n[PREP STEP {step_num}/{total_steps}] {step_text}")
-        if is_final_placement_step:
+        if is_place_step:
             spoken_step = (
-                f"Final step, step {step_num} of {total_steps}. {step_text} "
-                "I will watch for the microwave door to open and close."
+                f"Step {step_num} of {total_steps}. {step_text} "
+                "Tell me when you have placed it inside."
             )
         else:
-            spoken_step = f"Step {step_num} of {total_steps}. {step_text} Say done when you are ready."
+            spoken_step = f"Step {step_num} of {total_steps}. {step_text} Say done when you finish."
         speak_text(spoken_step, blocking=True)
 
         action = listener.wait_for_step_confirmation(
@@ -764,8 +836,11 @@ def run_prep_and_microwave_placement(
             step_text=step_text,
             ser=ser,
             door_tracker=door_tracker,
-            require_door_cycle=is_final_placement_step,
+            require_door_cycle=False,
         )
+        if door_tracker is not None:
+            listener._poll_door_transition(ser, door_tracker)
+        cur_door = _poll_latest_door_state(ser, door_tracker)
 
         if action == "repeat":
             speak_text("No problem. Let me repeat that step.", blocking=True)
@@ -778,57 +853,91 @@ def run_prep_and_microwave_placement(
                 "Say repeat when you want to hear the step again, or say done to move on.",
                 blocking=True,
             )
-            follow_up = listener.wait_for_step_confirmation(
-                step_num=step_num,
-                total_steps=total_steps,
-                step_text=step_text,
-                ser=ser,
-                door_tracker=door_tracker,
-                require_door_cycle=is_final_placement_step,
-            )
-            if follow_up not in ("confirm", "door_verified"):
-                continue
-            action = follow_up
+            continue
 
-        if is_final_placement_step:
-            print("\n=== DOOR OPEN->CLOSE VERIFIED — CUTTING IMMEDIATELY TO MICROWAVE MONITOR ===\n")
-            speak_text(
-                f"Great, I see the microwave door closed. I am now watching the timer for {spoken_time}.",
-                blocking=False,
+        # On food placement step, gently remind once if door never opened (2-strike fail-operational override)
+        if is_place_step and ser is not None:
+            saw_open = bool(
+                (door_tracker is not None and (door_tracker.get("opened_for_placement") or door_tracker.get("last_val") == "0"))
+                or cur_door == "0"
             )
-            return True
+            if not saw_open:
+                place_door_strikes += 1
+                if place_door_strikes < 2:
+                    print("[PLACEMENT CHECK] User said done, but door has not opened yet — reminding once.")
+                    speak_text(
+                        f"It looks like the microwave door has not been opened yet. "
+                        f"Please open the door, place {food_name} inside, and say done.",
+                        blocking=True,
+                    )
+                    continue
+                print("[PLACEMENT OVERRIDE] Proceeding after 2 verbal confirmations (fail-operational mode).")
 
-        speak_text("Good job. Next step.", blocking=True)
-        time.sleep(0.2)
+        if not is_place_step:
+            speak_text("Good job. Next step.", blocking=True)
+            time.sleep(0.2)
         idx += 1
 
-    return False
+    # 2. Door-close verification (moves straight to keypad step if door is already closed)
+    door_closed = _wait_for_door_closed(ser, door_tracker, listener)
+
+    # 3. Turn microwave relay ON right before reading the keypad entry step
+    if ser is not None:
+        print("[RELAY] Turning microwave relay ON before keypad instruction...")
+        send_relay_command(ser, 1)
+        time.sleep(0.2)
+
+    final_step_num = total_steps
+    print(f"\n[PREP STEP {final_step_num}/{total_steps}] {keypad_step}")
+    speak_text(
+        f"Last step, step {final_step_num} of {total_steps}. The microwave is ready. "
+        f"{keypad_step} I will watch the timer start.",
+        blocking=False,
+    )
+    return door_closed
 
 
 def wait_with_user_for_cooldown(
     food_name: str,
     cooldown_sec: int,
     listener: VoiceConfirmationListener,
-) -> None:
+    ser: BTSerial | None = None,
+    door_tracker: dict | None = None,
+) -> tuple[bool, str | None]:
     """
     Actively waits with the user during the required cooldown period after cooking finishes,
-    providing calm progress updates and telling them clearly when it is safe to remove the food.
+    providing calm 30-second progress updates and watching the door sensor.
+    If the user opens the door early, speaks ONE gentle reminder with remaining time and logs
+    door_has_opened = True.
+    Returns (door_has_opened, latest_door_state).
     """
+    if door_tracker is not None:
+        door_tracker["state"] = "1"
+        door_tracker["last_val"] = "1"
+        door_tracker["confirmed_state"] = "1"
+        door_tracker["opened_since"] = None
+        door_tracker["opened_for_placement"] = False
+        door_tracker["closed_after_placement"] = False
+    door_has_opened = False
+    latest_door_state = "1"
+
     if not VOICE_AND_DIRECTIONS or cooldown_sec <= 0:
-        return
+        return door_has_opened, latest_door_state
 
     spoken_cooldown = format_spoken_duration(cooldown_sec)
     print(f"\n=== ACTIVE COOLDOWN TIMER ({cooldown_sec}s / {format_mmss(cooldown_sec)}) ===")
     speak_text(
-        f"Your {food_name} is very hot right now. Leave it inside the microwave with the door closed. "
-        f"We are going to wait together for {spoken_cooldown} so it can cool down safely. "
+        f"Your {food_name} is done cooking, and it is very hot right now. "
+        f"Leave it inside the microwave with the door closed for {spoken_cooldown} so it can cool down safely. "
         "I will tell you when it is okay to take it out.",
         blocking=True,
     )
 
     start_ts = time.monotonic()
-    halfway_announced = False
+    last_printed_sec = -1
+    announced_marks: set[int] = set()
     ten_sec_announced = False
+    early_open_reminded = False
 
     while True:
         elapsed = time.monotonic() - start_ts
@@ -836,30 +945,73 @@ def wait_with_user_for_cooldown(
         if remaining <= 0:
             break
 
-        sys.stdout.write(f"\r[COOLDOWN] Waiting with user... {format_mmss(remaining)} remaining   ")
-        sys.stdout.flush()
+        rem_sec = int(math.ceil(remaining))
 
-        if cooldown_sec >= 40 and not halfway_announced and remaining <= (cooldown_sec / 2.0):
-            halfway_announced = True
-            print()
-            speak_text(
-                f"We are halfway done waiting. About {format_spoken_duration(int(round(remaining)))} left.",
-                blocking=False,
+        # Poll door sensor during cooldown
+        cur_state = _poll_latest_door_state(ser, door_tracker)
+        if cur_state is not None:
+            latest_door_state = cur_state
+            if cur_state == "0":
+                door_has_opened = True
+                if not early_open_reminded:
+                    early_open_reminded = True
+                    spoken_left = format_spoken_duration(rem_sec)
+                    print(f"\n[COOLDOWN DOOR OPEN] User opened door early with {format_mmss(rem_sec)} left (logged open=True).")
+                    speak_text(
+                        f"Your {food_name} is still cooling down so it does not burn your mouth. "
+                        f"Please wait {spoken_left} before eating.",
+                        blocking=False,
+                    )
+
+        if rem_sec != last_printed_sec:
+            last_printed_sec = rem_sec
+            sys.stdout.write(
+                f"\r[COOLDOWN] Food cooling down safely — {format_mmss(rem_sec)} remaining ({rem_sec}s)   "
             )
+            sys.stdout.flush()
+            if LAST_PHASE2_BLANK_IMAGE:
+                render_micromate_preview(
+                    base64_image=LAST_PHASE2_BLANK_IMAGE,
+                    timer_text=f"COOL {format_mmss(rem_sec)}",
+                    total_cooked_sec=ACTIVE_TARGET_SECONDS,
+                    target_sec=ACTIVE_TARGET_SECONDS,
+                    status_msg=f"Cooling down ({format_mmss(rem_sec)} left)...",
+                    relay_state=0,
+                )
 
-        if cooldown_sec >= 20 and not ten_sec_announced and remaining <= 10.0:
+        # Speak a calm, encouraging check-in at every 30-second milestone (e.g., 90s, 60s, 30s)
+        if (
+            rem_sec < cooldown_sec
+            and rem_sec >= 30
+            and (rem_sec % 30 == 0)
+            and rem_sec not in announced_marks
+        ):
+            announced_marks.add(rem_sec)
+            spoken_rem = format_spoken_duration(rem_sec)
+            print(f"\n[COOLDOWN CHECK-IN] {format_mmss(rem_sec)} left until food is cool enough to eat.")
+            if rem_sec == 30:
+                speak_text(
+                    "Almost there! Just 30 more seconds until your food is cool enough to eat safely.",
+                    blocking=False,
+                )
+            else:
+                speak_text(
+                    f"Your {food_name} is still cooling down so it does not burn your mouth. "
+                    f"Another {spoken_rem} until it is cool enough to eat.",
+                    blocking=False,
+                )
+
+        if cooldown_sec >= 20 and not ten_sec_announced and rem_sec == 10:
             ten_sec_announced = True
-            print()
-            speak_text("Almost ready, ten more seconds.", blocking=False)
+            print("\n[COOLDOWN CHECK-IN] 10 seconds left.")
+            speak_text("Almost ready — just 10 more seconds.", blocking=False)
 
-        time.sleep(0.25)
+        if SHOW_PHASE2_PREVIEW:
+            cv2.waitKey(1)
+        time.sleep(0.15)
 
     print("\n[COOLDOWN COMPLETE] Safe to open door and remove food!\n")
-    speak_text(
-        f"Cooldown is finished. It is okay to open the microwave door and take out your {food_name} now. "
-        "Please use a towel or oven mitt to hold the edges carefully.",
-        blocking=True,
-    )
+    return door_has_opened, latest_door_state
 
 
 def run_post_cook_walkthrough(
@@ -867,56 +1019,118 @@ def run_post_cook_walkthrough(
     cooldown_sec: int,
     post_cook_steps: list[str],
     listener: VoiceConfirmationListener,
+    ser: BTSerial | None = None,
+    door_tracker: dict | None = None,
 ) -> None:
     """
-    Runs after the microwave finishes cooking when VOICE_AND_DIRECTIONS is True.
+    Runs once after the microwave finishes cooking when VOICE_AND_DIRECTIONS is True:
+      1) Waits through cooldown (tracking if door opened early)
+      2) Prompts user to open door, take out food safely, and close door; confirms removal
+         AND ensures the door has been opened at least once and closed before looping back
+      3) Delivers a warm, non-confirmed final safety notice ("Be cautious with your first bite...")
     """
     if not VOICE_AND_DIRECTIONS:
         return
 
-    if cooldown_sec > 0:
-        wait_with_user_for_cooldown(food_name, cooldown_sec, listener)
+    door_has_opened, latest_door_state = wait_with_user_for_cooldown(
+        food_name=food_name,
+        cooldown_sec=cooldown_sec,
+        listener=listener,
+        ser=ser,
+        door_tracker=door_tracker,
+    )
 
-    steps = []
+    extra_steps = []
     for s in post_cook_steps:
         sl = s.lower()
-        if cooldown_sec > 0 and any(k in sl for k in ("wait 1", "wait one", "wait 2", "wait two", "let stand", "cool enough")):
+        if any(k in sl for k in ("wait 1", "wait one", "wait 2", "wait two", "let stand", "cool enough", "first bite", "cautious")):
             continue
-        steps.append(s)
+        extra_steps.append(s)
 
-    if not steps:
-        if cooldown_sec > 0:
-            steps = [
-                f"Carefully lift your {food_name} out of the microwave using a towel or oven mitt, and enjoy your meal."
-            ]
-        else:
-            steps = [
-                f"The {food_name} and container will be hot. Open the microwave door carefully and use a towel or oven mitt to take it out."
-            ]
+    print("\n=== PHASE 3: POST-COOK REMOVAL & DOOR CHECK ===")
+    if door_has_opened:
+        removal_prompt = (
+            f"Cooldown is finished! Your {food_name} is cool enough to eat now. "
+            "If you have not already, carefully take it out using a towel or oven mitt, and close the microwave door. "
+            "Tell me when you have taken your food out."
+        )
+    else:
+        removal_prompt = (
+            f"Cooldown is finished! Please open the microwave door, carefully take out your {food_name} "
+            "using a towel or oven mitt, and close the microwave door. "
+            "Tell me when you have taken your food out."
+        )
 
-    total_steps = len(steps)
-    print(f"\n=== PHASE 3: POST-COOK SAFETY WALKTHROUGH ({total_steps} Steps) ===")
+    speak_text(removal_prompt, blocking=True)
 
-    idx = 0
-    while idx < total_steps:
-        step_num = idx + 1
-        step_text = steps[idx]
+    # Reset placement open flag right before cooldown/post-cook tracking
+    door_check_strikes = 0
 
-        print(f"\n[POST-COOK STEP {step_num}/{total_steps}] {step_text}")
-        spoken_step = f"Final check, step {step_num} of {total_steps}. {step_text} Say done when finished."
-        speak_text(spoken_step, blocking=True)
+    # Wait for user to confirm food removal AND verify door has been opened at least once & closed
+    while True:
+        action = listener.wait_for_step_confirmation(
+            step_num=1,
+            total_steps=1,
+            step_text=f"Take out {food_name} and close the microwave door.",
+            ser=ser,
+            door_tracker=door_tracker,
+            require_door_cycle=False,
+        )
+        cur_state = _poll_latest_door_state(ser, door_tracker)
+        if door_tracker is not None and door_tracker.get("opened_for_placement"):
+            door_has_opened = True
+        if cur_state is not None:
+            latest_door_state = cur_state
+            if cur_state == "0":
+                door_has_opened = True
 
-        action = listener.wait_for_step_confirmation(step_num, total_steps, step_text)
         if action == "repeat":
-            speak_text("Let me repeat that.", blocking=True)
+            speak_text(removal_prompt, blocking=True)
             continue
-        if action == "help":
-            speak_text("Take your time. Say done when you are ready to continue.", blocking=True)
-            if listener.wait_for_step_confirmation(step_num, total_steps, step_text) != "confirm":
-                continue
-        idx += 1
 
-    speak_text("All done. Enjoy your meal safely!", blocking=True)
+        if action == "help":
+            speak_text(
+                "Take your time. Use a towel or oven mitt to lift your food out safely, close the microwave door, and say done.",
+                blocking=True,
+            )
+            continue
+
+        if ser is not None:
+            if not door_has_opened:
+                door_check_strikes += 1
+                if door_check_strikes >= 2:
+                    print("[POST-COOK OVERRIDE] Proceeding after 2 verbal confirmations (door sensor never saw '0').")
+                    break
+                print("[POST-COOK CHECK] User said done, but door has not opened yet — reminding user.")
+                speak_text(
+                    f"It looks like the microwave door has not been opened yet. "
+                    f"Please open the door, take out your {food_name} carefully, and close the door. Say done when you have it.",
+                    blocking=True,
+                )
+                continue
+            if latest_door_state == "0":
+                door_check_strikes += 1
+                if door_check_strikes >= 2:
+                    print("[POST-COOK OVERRIDE] Proceeding after 2 verbal confirmations (door sensor still '0').")
+                    break
+                print("[POST-COOK CHECK] User said done, but door is still open (0) — reminding to close door.")
+                speak_text(
+                    "Great job getting your food! Please close the microwave door and say done before we finish.",
+                    blocking=True,
+                )
+                continue
+
+        break
+
+    for s in extra_steps:
+        speak_text(f"{s}.", blocking=True)
+
+    # Final non-confirmed safety notice
+    print("[POST-COOK COMPLETE] Delivering final safety notice (no confirmation required).\n")
+    speak_text(
+        f"Enjoy your {food_name}! Please be cautious with your first bite, because the inside can still be warm.",
+        blocking=True,
+    )
 
 
 def format_spoken_duration(total_seconds: int) -> str:
@@ -964,7 +1178,7 @@ def get_target_seconds() -> int:
     return ACTIVE_TARGET_SECONDS
 
 
-def send_relay_command(ser: serial.Serial, relay_state: int) -> None:
+def send_relay_command(ser: BTSerial, relay_state: int) -> None:
     """Sends '1' (active) or '0' (inactive) to Pico 2 W over Bluetooth."""
     cmd = b"1" if relay_state == 1 else b"0"
     ser.write(cmd)
@@ -973,7 +1187,7 @@ def send_relay_command(ser: serial.Serial, relay_state: int) -> None:
     print(f"[HW RELAY] Sent '{cmd.decode()}' -> Relay {'ON (1)' if relay_state == 1 else 'OFF (0)'}")
 
 
-def settle_door_state(ser: serial.Serial, initial_val: str, settle_sec: float = DOOR_CLOSE_SETTLE_SEC) -> str:
+def settle_door_state(ser: BTSerial, initial_val: str, settle_sec: float = DOOR_CLOSE_SETTLE_SEC) -> str:
     """
     Waits until mechanical switch bounce stops for `settle_sec` (1.5s) and returns
     the final settled door state ('0' or '1').
@@ -991,7 +1205,7 @@ def settle_door_state(ser: serial.Serial, initial_val: str, settle_sec: float = 
     return latest
 
 
-def confirm_door_open(ser: serial.Serial, confirm_sec: float = DOOR_OPEN_CONFIRM_SEC) -> bool:
+def confirm_door_open(ser: BTSerial, confirm_sec: float = DOOR_OPEN_CONFIRM_SEC) -> bool:
     """
     Returns True ONLY if no '1' (closed contact) arrives during `confirm_sec` (3.5s).
     """
@@ -1102,7 +1316,15 @@ def render_micromate_preview(
             1,
         )
 
-        cv2.imshow(PHASE2_WINDOW_NAME, preview)
+        preview = cv2.resize(preview, (600, 450), interpolation=cv2.INTER_AREA)
+        global PHASE2_WINDOW_PLACED
+        if not PHASE2_WINDOW_PLACED:
+            cv2.namedWindow(PHASE2_WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+            cv2.imshow(PHASE2_WINDOW_NAME, preview)
+            cv2.moveWindow(PHASE2_WINDOW_NAME, 1290, 275)
+            PHASE2_WINDOW_PLACED = True
+        else:
+            cv2.imshow(PHASE2_WINDOW_NAME, preview)
         cv2.waitKey(1)
     except Exception as e:
         print(f"[PREVIEW WARN] Could not render MicroMate frame: {e}")
@@ -1173,14 +1395,14 @@ def query_vision_llm(base64_image: str, prompt: str = PROMPT) -> tuple[str | Non
         return None, llm_elapsed
 
 
-def run_autonomous_cook_cycle(ser: serial.Serial) -> tuple[str, bool]:
+def run_autonomous_cook_cycle(ser: BTSerial, initial_cooked_sec: int = 0) -> tuple[str, int]:
     """
     Monitors the microwave countdown timer until door opens or cook finishes.
-    Returns (new_door_state, cook_finished_or_aborted_after_heating).
+    Returns (new_door_state, cumulative_total_cooked_sec).
     """
     prev_read_sec: int | None = None
     prev_read_ts: float | None = None
-    total_cooked_sec: int = 0
+    total_cooked_sec: int = initial_cooked_sec
     consecutive_blank_reads: int = 0
     consecutive_stalled_reads: int = 0
     consecutive_zero_reads: int = 0
@@ -1208,14 +1430,14 @@ def run_autonomous_cook_cycle(ser: serial.Serial) -> tuple[str, bool]:
             print("\n[DOOR] Door Opened (0) confirmed — stopping monitoring.\n")
             if last_sent_relay != 0:
                 send_relay_command(ser, 0)
-            return "0", (total_cooked_sec > 0)
+            return "0", total_cooked_sec
 
         try:
             b64_image = request_and_save_frame(ser)
         except TimeoutError as e:
             print(f"[CAM WARN] {e} — retrying...")
             continue
-        except serial.SerialException as e:
+        except OSError as e:
             print(f"[CAM ERROR] Serial connection lost: {e}")
             raise
 
@@ -1247,11 +1469,12 @@ def run_autonomous_cook_cycle(ser: serial.Serial) -> tuple[str, bool]:
             relay_state=last_sent_relay,
         )
 
+        capture_ts = time.perf_counter()
         reply, response_time = query_vision_llm(b64_image)
         if reply is None:
             continue
 
-        now_ts = time.perf_counter()
+        now_ts = capture_ts
         current_read_sec = parse_mmss(reply)
         step_lapsed: int | None = None
         idle_remaining_sec: float | None = None
@@ -1280,7 +1503,7 @@ def run_autonomous_cook_cycle(ser: serial.Serial) -> tuple[str, bool]:
                 else:
                     empty_idle_start_ts = None
                     if prev_read_sec is not None and prev_read_ts is not None and prev_read_sec > 0:
-                        wall_dt = max(0.5, now_ts - prev_read_ts)
+                        wall_dt = max(0.5, (now_ts - prev_read_ts) if prev_read_ts is not None else 0.5)
                         raw_drop = prev_read_sec - current_read_sec
                         if 0 < raw_drop <= (wall_dt + 2.5):
                             step_lapsed = raw_drop
@@ -1289,23 +1512,28 @@ def run_autonomous_cook_cycle(ser: serial.Serial) -> tuple[str, bool]:
                     prev_read_ts = now_ts
 
             # PHASE B: Active cooking (wall-clock glare & upward-spike rejection)
+            elif prev_read_sec is None:
+                prev_read_sec = current_read_sec
+                prev_read_ts = now_ts
             else:
-                wall_dt = max(0.5, now_ts - prev_read_ts)
+                wall_dt = max(0.5, (now_ts - prev_read_ts) if prev_read_ts is not None else 0.5)
                 max_plausible_drop = wall_dt + 2.5
                 raw_drop = prev_read_sec - current_read_sec
 
                 if current_read_sec == 0:
                     consecutive_zero_reads += 1
-                    if prev_read_sec <= (wall_dt + 3.0) or consecutive_zero_reads >= 4:
+                    if prev_read_sec <= (wall_dt + 3.0) or consecutive_zero_reads >= 2:
                         step_lapsed = min(prev_read_sec, int(round(wall_dt)))
                         total_cooked_sec += max(0, step_lapsed)
                         prev_read_sec = 0
                         prev_read_ts = now_ts
+                        if 0 < (target_sec - total_cooked_sec) <= 5:
+                            total_cooked_sec = target_sec
                         confirmed_zero_finish = True
                     else:
                         print(
                             f"[GLARE FILTER] Ignored sudden 00:00 jump from {format_mmss(prev_read_sec)} "
-                            f"(strike {consecutive_zero_reads}/4)."
+                            f"(strike {consecutive_zero_reads}/2)."
                         )
                 elif 0 < raw_drop <= max_plausible_drop:
                     consecutive_zero_reads = 0
@@ -1324,19 +1552,33 @@ def run_autonomous_cook_cycle(ser: serial.Serial) -> tuple[str, bool]:
                 else:
                     consecutive_zero_reads = 0
                     if current_read_sec > prev_read_sec:
-                        outlier_streak = 0
-                        print(
-                            f"[GLARE FILTER] Ignored upward glare spike {format_mmss(prev_read_sec)} -> "
-                            f"{format_mmss(current_read_sec)} in {wall_dt:.1f}s."
-                        )
+                        if prev_read_sec <= 5 and current_read_sec >= 60:
+                            step_lapsed = prev_read_sec
+                            total_cooked_sec += max(0, step_lapsed)
+                            if 0 < (target_sec - total_cooked_sec) <= 5:
+                                total_cooked_sec = target_sec
+                            prev_read_sec = 0
+                            prev_read_ts = now_ts
+                            confirmed_zero_finish = True
+                            print(f"[END-OF-CYCLE RESET] Display reset ({format_mmss(current_read_sec)}) after countdown finish.")
+                        else:
+                            outlier_streak = 0
+                            print(
+                                f"[GLARE FILTER] Ignored upward glare spike {format_mmss(prev_read_sec)} -> "
+                                f"{format_mmss(current_read_sec)} in {wall_dt:.1f}s."
+                            )
                     else:
                         outlier_streak += 1
                         print(
                             f"[GLARE FILTER] Ignored implausible drop {format_mmss(prev_read_sec)} -> "
-                            f"{format_mmss(current_read_sec)} in {wall_dt:.1f}s (strike {outlier_streak}/4)."
+                            f"{format_mmss(current_read_sec)} in {wall_dt:.1f}s (strike {outlier_streak}/2)."
                         )
-                        if outlier_streak >= 4:
+                        if outlier_streak >= 2:
+                            resync_lapsed = min(raw_drop, max(1, int(round(wall_dt))))
+                            total_cooked_sec += resync_lapsed
                             prev_read_sec = current_read_sec
+                            prev_read_ts = now_ts
+                            outlier_streak = 0
                             prev_read_ts = now_ts
                             outlier_streak = 0
 
@@ -1347,32 +1589,54 @@ def run_autonomous_cook_cycle(ser: serial.Serial) -> tuple[str, bool]:
             step_lapsed=step_lapsed,
             idle_remaining_sec=idle_remaining_sec,
         )
-        if "excessive cook time" not in status_msg.lower():
-            relay_state = 1
 
-        if relay_state == 0 and "excessive cook time" in status_msg.lower() and spoken_alert_stage != "cutoff":
-            spoken_alert_stage = "cutoff"
-            speak_text(
-                "Safety alert. The food has been cooking too long, so I turned off the microwave power. "
-                "Please open the door carefully and use a towel or oven mitt because the dish will be very hot."
+        if target_sec > 0 and total_cooked_sec >= target_sec:
+            status_msg = "Target cook time reached - power OFF."
+            relay_state = 0
+            if last_sent_relay != 0:
+                print(f"[RELAY TRACE] Switching OFF (0) at cooked={total_cooked_sec}s / target={target_sec}s")
+                send_relay_command(ser, 0)
+                last_sent_relay = 0
+            render_micromate_preview(
+                base64_image=b64_image,
+                timer_text=reply,
+                total_cooked_sec=total_cooked_sec,
+                target_sec=target_sec,
+                status_msg=status_msg,
+                relay_state=0,
             )
-        elif "Excessive" in status_msg and spoken_alert_stage not in ("warn", "cutoff"):
-            spoken_alert_stage = "warn"
-            speak_text(
-                "Warning. The food is cooking longer than the directions say. "
-                "Please press stop and open the microwave door carefully."
-            )
-        elif status_msg == "Cook complete. Open door." and spoken_alert_stage is None:
-            spoken_alert_stage = "complete"
-            if ACTIVE_COOLDOWN_SECONDS > 0:
-                speak_text(
-                    "Your food is done cooking. Please leave the door closed for a moment while we let it cool down."
-                )
-            else:
-                speak_text(
-                    "Your food is done cooking. Please open the microwave door carefully."
-                )
+            print(f"[RESPONSE TIME]       {response_time:.2f}s")
+            print(f"[TIMER READING]       {reply}")
+            print(f"[TOTAL COOKING TIME]  {format_mmss(total_cooked_sec)} ({total_cooked_sec}s)")
+            print(f"[TARGET COOKING TIME] {format_mmss(target_sec)} ({target_sec}s)")
+            print(f"[STATUS]              {status_msg}")
+            print(f"[RELAY]               relay: 0\n")
+            global LAST_PHASE2_BLANK_IMAGE
+            LAST_PHASE2_BLANK_IMAGE = b64_image
+            try:
+                time.sleep(0.35)
+                final_blank = request_and_save_frame(ser)
+                if final_blank:
+                    LAST_PHASE2_BLANK_IMAGE = final_blank
+                    render_micromate_preview(
+                        base64_image=LAST_PHASE2_BLANK_IMAGE,
+                        timer_text="OFF",
+                        total_cooked_sec=total_cooked_sec,
+                        target_sec=target_sec,
+                        status_msg="Cooking complete - power OFF.",
+                        relay_state=0,
+                    )
+                    if SHOW_PHASE2_PREVIEW:
+                        cv2.waitKey(1)
+            except Exception as e:
+                print(f"[CAM WARN] Final blank-screen capture skipped ({e}); using last frame.")
 
+            if not VOICE_AND_DIRECTIONS:
+                if spoken_alert_stage != "complete":
+                    spoken_alert_stage = "complete"
+            return "1", total_cooked_sec
+
+        relay_state = 1
         if relay_state != last_sent_relay:
             send_relay_command(ser, relay_state)
             last_sent_relay = relay_state
@@ -1397,23 +1661,27 @@ def run_autonomous_cook_cycle(ser: serial.Serial) -> tuple[str, bool]:
             if empty_idle_start_ts is not None:
                 idle_elapsed = now_ts - empty_idle_start_ts
                 if idle_elapsed >= EMPTY_IDLE_TIMEOUT_SEC:
-                    print(
-                        f"[AUTO-STOP] No time entered within {EMPTY_IDLE_TIMEOUT_SEC:.0f}s of door close. "
-                        "Returning to idle.\n"
-                    )
-                    return "1", False
+                    if not globals().get("_time_reminder_spoken", False):
+                        globals()["_time_reminder_spoken"] = True
+                        print(f"\n[REMINDER] No time entered within {int(EMPTY_IDLE_TIMEOUT_SEC)}s. Reminding user and waiting another {int(EMPTY_IDLE_TIMEOUT_SEC)}s...")
+                        say("Please enter the cooking time on the microwave.")
+                        empty_idle_start_ts = time.monotonic()
+                        continue
+                    globals()["_time_reminder_spoken"] = False
+                    print("Returning to idle.\n")
+                    return "1", total_cooked_sec
         else:
             if consecutive_blank_reads >= MAX_BLANK_READS:
                 print("[AUTO-STOP] Timer display went black (power cut). Ending cycle.\n")
-                return "1", True
+                return "1", total_cooked_sec
 
             if confirmed_zero_finish:
                 print("[AUTO-STOP] Timer reached 0. Ending cycle.\n")
-                return "1", True
+                return "1", total_cooked_sec
 
             if consecutive_stalled_reads >= MAX_STALLED_READS:
                 print(f"[AUTO-STOP] Timer unchanged for {MAX_STALLED_READS} consecutive reads. Ending cycle.\n")
-                return "1", True
+                return "1", total_cooked_sec
 
 
 def main() -> None:
@@ -1458,6 +1726,13 @@ def main() -> None:
         ACTIVE_POST_COOK_STEPS = []
 
         # --- PHASE 1: Scan food on turntable and extract target time & steps ---
+        # Safety: ensure microwave relay is OFF (0) before turntable scan in case previous run exited mid-cook
+        try:
+            with BTSerial(BT_MAC, channel=BT_CHANNEL, timeout=3.0) as init_ser:
+                send_relay_command(init_ser, 0)
+        except Exception as e:
+            print(f"[RELAY INIT] Pre-scan relay reset skipped ({e}).")
+
         scan_result = scan_food_on_turntable(
             ollama_url=OLLAMA_URL,
             model_name=MODEL_NAME,
@@ -1465,7 +1740,8 @@ def main() -> None:
         )
         if scan_result is not None:
             ACTIVE_TARGET_SECONDS = scan_result["target_sec"]
-            ACTIVE_COOLDOWN_SECONDS = int(scan_result.get("cooldown_sec") or 0)
+            raw_cooldown = int(scan_result.get("cooldown_sec") or 0)
+            ACTIVE_COOLDOWN_SECONDS = raw_cooldown if raw_cooldown > 0 else 120
             ACTIVE_FOOD_NAME = scan_result.get("food_name", "your food")
 
             if "prep_steps" in scan_result:
@@ -1495,26 +1771,12 @@ def main() -> None:
             print(f"[HANDOFF] Using default target cook time: {format_mmss(ACTIVE_TARGET_SECONDS)} ({ACTIVE_TARGET_SECONDS}s)\n")
 
         # --- Connect to MicroMate microwave hardware for Phases 1B, 2, and 3 ---
-        print(f"=== Connecting to MicroMate Microwave Sensor on {SERIAL_PORT} ===")
-        if not ensure_rfcomm_port(SERIAL_PORT, force_setup=False):
-            time.sleep(1.5)
-            continue
-
+        print(f"=== Connecting to MicroMate Microwave Sensor on {BT_MAC} (channel {BT_CHANNEL}) ===")
         try:
-            _ser_handle = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=2.0)
-        except (OSError, serial.SerialException) as exc:
-            print(f"  [BT RECOVERY] Initial open failed ({exc}) — running bt_setup and returning to top of loop...")
-            reopen_rfcomm_serial(None, SERIAL_PORT, BAUD_RATE, timeout=2.0, force_setup=True)
-            time.sleep(1.5)
-            continue
-
-        try:
-            with _ser_handle as ser:
-                ser.dtr = True
-                ser.rts = True
-                time.sleep(2.0)
+            with BTSerial(BT_MAC, channel=BT_CHANNEL, timeout=TIMEOUT) as ser:
                 ser.reset_input_buffer()
                 ser.reset_output_buffer()
+                send_relay_command(ser, 0)  # Always start Phase 1B with relay safely OFF
 
                 door_tracker = {"state": None, "opened_for_placement": False, "closed_after_placement": False}
 
@@ -1530,7 +1792,7 @@ def main() -> None:
                         )
                     else:
                         speak_text(
-                            f"Scan skipped. Place your food in the microwave, close the door, and set {format_spoken_duration(ACTIVE_TARGET_SECONDS)}.",
+                            f"Scan skipped. Place your food in the microwave, close the door, press clear or stop if needed, and set {format_spoken_duration(ACTIVE_TARGET_SECONDS)}.",
                             blocking=False,
                         )
                         door_verified_closed = False
@@ -1543,73 +1805,108 @@ def main() -> None:
                 door_state: str | None = "1" if door_verified_closed else door_tracker.get("state")
                 has_seen_open: bool = False
 
-                if door_verified_closed:
-                    door_state, heated = run_autonomous_cook_cycle(ser)
-                    if VOICE_AND_DIRECTIONS and heated:
-                        send_relay_command(ser, 0)
-                        run_post_cook_walkthrough(
-                            food_name=ACTIVE_FOOD_NAME,
-                            cooldown_sec=ACTIVE_COOLDOWN_SECONDS,
-                            post_cook_steps=ACTIVE_POST_COOK_STEPS,
-                            listener=listener,
+                cumulative_cooked_sec = 0
+                need_door_cycle = not door_verified_closed
+
+                while True:
+                    if not need_door_cycle:
+                        door_state, cumulative_cooked_sec = run_autonomous_cook_cycle(
+                            ser, initial_cooked_sec=cumulative_cooked_sec
                         )
-                else:
-                    print("Waiting for microwave door open (0) -> close (1) to start timer monitor...\n")
-                    while True:
-                        if SHOW_PHASE2_PREVIEW:
-                            cv2.waitKey(1)
+                    else:
+                        print("Waiting for microwave door open (0) -> close (1) to start timer monitor...\n")
+                        while True:
+                            if SHOW_PHASE2_PREVIEW:
+                                cv2.waitKey(1)
 
-                        if ser.in_waiting == 0:
-                            time.sleep(0.02)
-                            continue
+                            if ser.in_waiting == 0:
+                                time.sleep(0.02)
+                                continue
 
-                        raw_val = parse_door_line(ser.readline())
-                        if raw_val is None:
-                            continue
+                            raw_val = parse_door_line(ser.readline())
+                            if raw_val is None:
+                                continue
 
-                        val = settle_door_state(ser, raw_val, settle_sec=DOOR_CLOSE_SETTLE_SEC)
+                            val = settle_door_state(ser, raw_val, settle_sec=DOOR_CLOSE_SETTLE_SEC)
 
-                        if val == "0":
-                            if door_state != "0":
-                                door_state = "0"
-                                has_seen_open = True
-                                print("[DOOR] Door Open (0) — ready! Close door (1) to start cooking monitor...\n")
-                        elif val == "1":
-                            if door_state != "1":
-                                door_state = "1"
-                                if not has_seen_open:
-                                    print("[DOOR] Door Closed (1) detected on startup — open door (0) first to arm cycle.\n")
-                                    continue
-                                door_state, heated = run_autonomous_cook_cycle(ser)
-                                if VOICE_AND_DIRECTIONS and heated:
-                                    send_relay_command(ser, 0)
-                                    run_post_cook_walkthrough(
-                                        food_name=ACTIVE_FOOD_NAME,
-                                        cooldown_sec=ACTIVE_COOLDOWN_SECONDS,
-                                        post_cook_steps=ACTIVE_POST_COOK_STEPS,
-                                        listener=listener,
+                            if val == "0":
+                                if door_state != "0":
+                                    door_state = "0"
+                                    has_seen_open = True
+                                    print("[DOOR] Door Open (0) — ready! Close door (1) to start cooking monitor...\n")
+                            elif val == "1":
+                                if door_state != "1":
+                                    door_state = "1"
+                                    if not has_seen_open:
+                                        print("[DOOR] Door Closed (1) detected on startup — open door (0) first to arm cycle.\n")
+                                        continue
+                                    door_state, cumulative_cooked_sec = run_autonomous_cook_cycle(
+                                        ser, initial_cooked_sec=cumulative_cooked_sec
                                     )
-                                break
+                                    break
+
+                    # Check if cooking stopped short of target time
+                    if 0 < cumulative_cooked_sec < ACTIVE_TARGET_SECONDS:
+                        remaining_sec = ACTIVE_TARGET_SECONDS - cumulative_cooked_sec
+                        spoken_rem = format_spoken_duration(remaining_sec)
+                        digits_rem = format_keypad_digits(remaining_sec)
+                        print(
+                            f"[UNDERCOOKED] Cooked {cumulative_cooked_sec}s / {ACTIVE_TARGET_SECONDS}s "
+                            f"— {remaining_sec}s remaining."
+                        )
+                        if VOICE_AND_DIRECTIONS:
+                            if door_state == "0":
+                                speak_text(
+                                    f"Your {ACTIVE_FOOD_NAME} has not cooked long enough yet. "
+                                    f"It still needs {spoken_rem}. Close the microwave door, press {digits_rem}, and press Start.",
+                                    blocking=False,
+                                )
+                                has_seen_open = True
+                                need_door_cycle = True
+                            else:
+                                speak_text(
+                                    f"Your {ACTIVE_FOOD_NAME} has not cooked long enough yet. "
+                                    f"It still needs {spoken_rem}. Press clear or stop if needed, press {digits_rem}, and press Start.",
+                                    blocking=False,
+                                )
+                                need_door_cycle = False
+                        else:
+                            need_door_cycle = (door_state == "0")
+                            has_seen_open = (door_state == "0")
+                        continue
+
+                    if cumulative_cooked_sec >= ACTIVE_TARGET_SECONDS:
+                        send_relay_command(ser, 0)
+                        if VOICE_AND_DIRECTIONS:
+                            run_post_cook_walkthrough(
+                                food_name=ACTIVE_FOOD_NAME,
+                                cooldown_sec=ACTIVE_COOLDOWN_SECONDS,
+                                post_cook_steps=ACTIVE_POST_COOK_STEPS,
+                                listener=listener,
+                                ser=ser,
+                                door_tracker=door_tracker,
+                            )
+                        break
 
             if SHOW_PHASE2_PREVIEW:
                 try:
                     cv2.destroyWindow(PHASE2_WINDOW_NAME)
+                    PHASE2_WINDOW_PLACED = False
                 except cv2.error:
                     pass
 
             print("\n=== MEAL CYCLE COMPLETE — RETURNING TO TURNTABLE MONITOR ===\n")
 
 
-        except (OSError, serial.SerialException) as exc:
-            print(f"  [BT RECOVERY] RFCOMM drop during cycle ({exc}) — re-running bt_setup and returning to top of loop...")
-            reopen_rfcomm_serial(None, SERIAL_PORT, BAUD_RATE, timeout=2.0, force_setup=True)
+        except OSError as exc:
+            print(f"  [BT RECOVERY] Bluetooth drop during cycle ({exc}) — reconnecting on next loop...")
             time.sleep(1.0)
             continue
 if __name__ == "__main__":
     try:
         main()
     except (KeyboardInterrupt, EOFError):
-        print("\nStopped LLM bridge.")
+        print("\nMakiMate Operation Stopped.")
     finally:
      _shutdown_tts_stream()
      cv2.destroyAllWindows()
